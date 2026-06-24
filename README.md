@@ -1,55 +1,130 @@
-# KodeCamp DevOps Handson
+# Dream Vacation Destinations
 
-Welcome to the KodeCamp DevOps Handson project! This repository demonstrates basic HTML usage as an introductory exercise.
+A simple full-stack app for building a bucket list of countries to visit — built to help you learn **Docker** and **Docker Compose**.
 
-## Files Included
+Inspired by [Dream-Vacation-App](https://github.com/obusorezekiel/Dream-Vacation-App).
 
-- **index.html** – Main page with text, basic HTML tags, form inputs, a table, and Google assets.
-- **2.html** – Similar practice page with common HTML elements.
-- **1.html** – Simple "Hello World" file.
+**Full technical documentation:** [DOCUMENTATION.md](./DOCUMENTATION.md) — architecture, implementation details, data flow, and design rationale.
 
-## Features
+**Docker reference (plain text):** [DOCUMENTATION.txt](./DOCUMENTATION.txt) — Dockerfile standards, Compose, volumes, networking, registry, and CI/CD patterns for this project.
 
-- Basic HTML tags: paragraphs, headings, links, images, buttons
-- Various input types: text, password, email, number, date, time, datetime-local, file
-- Table structure demonstration
+## What it does
 
-## Getting Started
+- **Add countries** to your dream vacation list (data fetched from the [REST Countries API](https://restcountries.com))
+- **View details** — capital, population, region, and flag for each country
+- **Remove countries** from your list
 
-1. Clone this repository:
-    ```bash
-    git clone <repository-url>
-    ```
-2. Open any of the `.html` files (such as `index.html`) in your web browser to view the page.
+## Architecture
 
-## Example Preview
-
-Here is a sample of what you’ll see in `index.html`:
-
-```html
-<h1>This is a heading</h1>
-<a href="https://www.google.com">Google</a>
-<img src="https://www.google.com/images/branding/googlelogo/1x/googlelogo_color_272x92dp.png" alt="Google Logo">
-<button>Click me</button>
-<input type="text" placeholder="Enter your name">
-<table>
-    <tr>
-        <th>Name</th>
-        <th>Age</th>
-        <th>City</th>
-    </tr>
-    <tr>
-        <td>John</td>
-        <td>25</td>
-        <td>New York</td>
-    </tr>
-</table>
+```
+┌─────────────┐     ┌─────────────┐     ┌──────────────┐
+│  Frontend   │────▶│   Backend   │────▶│  PostgreSQL  │
+│  (React)    │     │  (Express)  │     │   (db)       │
+│  port 8080  │     │  port 3001  │     │  (internal)  │
+└─────────────┘     └─────────────┘     └──────────────┘
 ```
 
-## Contributing
+| Service  | Tech              | Docker image        |
+|----------|-------------------|---------------------|
+| frontend | React + Vite + nginx | Multi-stage build |
+| backend  | Node.js + Express | node:20-alpine      |
+| db       | PostgreSQL 16     | postgres:16-alpine  |
 
-Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
+## Quick start with Docker
 
-## License
+**Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running.
 
-[MIT](LICENSE)
+```bash
+# Build and start all services
+docker compose up --build
+
+# Or run in the background
+docker compose up --build -d
+```
+
+Open **http://localhost:8080** in your browser.
+
+## Useful Docker commands
+
+```bash
+# View running containers
+docker compose ps
+
+# View logs
+docker compose logs -f
+
+# View logs for one service
+docker compose logs -f backend
+
+# Stop all services
+docker compose down
+
+# Stop and remove volumes (clears database)
+docker compose down -v
+
+# Rebuild a single service
+docker compose up --build backend
+```
+
+## Run locally without Docker
+
+### Backend
+
+```bash
+cd backend
+npm install
+cp .env.example .env   # then edit values if needed
+npm start
+```
+
+Key environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DATABASE_URL` | — | PostgreSQL connection string |
+| `PORT` | `3001` | Backend server port |
+| `COUNTRIES_API_BASE_URL` | `https://restcountries.com/v3.1` | REST Countries API base URL (v3.1 is deprecated; fallback is used automatically) |
+| `COUNTRIES_API_FALLBACK_BASE_URL` | `https://api.geocoded.me/v2` | Fallback API when the primary source is unavailable |
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+The Vite dev server proxies `/api` requests to `http://localhost:3001`.
+
+## Project structure
+
+```
+.
+├── docker-compose.yml      # Orchestrates all 3 services
+├── backend/
+│   ├── Dockerfile
+│   ├── server.js           # Express API
+│   └── package.json
+└── frontend/
+    ├── Dockerfile          # Multi-stage: build + nginx
+    ├── nginx.conf          # Proxies /api to backend
+    ├── src/
+    └── package.json
+```
+
+## API endpoints
+
+| Method | Endpoint              | Description              |
+|--------|-----------------------|--------------------------|
+| GET    | `/api/health`         | Health check             |
+| GET    | `/api/countries`      | List saved countries     |
+| POST   | `/api/countries`      | Add a country by name    |
+| DELETE | `/api/countries/:id`  | Remove a country         |
+
+## Learning notes
+
+- **`Dockerfile`** — instructions to build a single container image
+- **`docker-compose.yml`** — defines multiple services, networking, volumes, and dependencies
+- **`depends_on` + `healthcheck`** — backend waits until PostgreSQL is ready before starting
+- **Multi-stage frontend build** — Node builds the React app; nginx serves the static files (smaller final image)
+- **Named volume (`postgres_data`)** — database data persists across container restarts

@@ -1,0 +1,1181 @@
+================================================================================
+  DREAM VACATION DESTINATIONS — DOCKER & DEPLOYMENT DOCUMENTATION
+================================================================================
+
+Project:  Dream Vacation Destinations (KH_PRACTICE)
+Stack:    React + Vite (frontend) | Express + Node.js (backend) | PostgreSQL 16
+Purpose:  Full-stack vacation bucket-list app, containerized for local learning
+          and as a reference for Docker, Compose, and multi-service patterns.
+
+Inspired by: https://github.com/obusorezekiel/Dream-Vacation-App
+
+Related files:
+  - README.md           Quick start and command cheat sheet
+  - DOCUMENTATION.md    Full application architecture (Markdown)
+  - DOCUMENTATION.txt   This file — Docker-focused reference (plain text)
+
+
+================================================================================
+1. ARCHITECTURE OVERVIEW
+================================================================================
+
+  User browser (http://localhost:8080)
+           |
+           v
+  +---------------------+
+  |  vacation-frontend  |  nginx:alpine — serves React static build (port 80)
+  |  Proxies /api/* --> |  backend:3001
+  +----------+----------+
+             |
+             v
+  +---------------------+
+  |  vacation-backend   |  node:20-alpine — Express API (port 3001)
+  |  Reads/writes DB    |  Calls external country APIs
+  +----------+----------+
+             |
+      +------+------+
+      |             |
+      v             v
+  +--------+   +---------------------------+
+  | vacation-db |  External APIs           |
+  | postgres:16 |  restcountries.com/v3.1  |
+  | (internal)  |  api.geocoded.me/v2      |
+  +--------+   +---------------------------+
+
+Service summary:
+
+  Service    Image / build          Host port   Container port   Notes
+  ---------  -------------------    ---------   --------------   -----
+  frontend   ./frontend Dockerfile  8080        80               Multi-stage
+  backend    ./backend Dockerfile   3001        3001             Single-stage
+  db         postgres:16-alpine   (none)      5432             Internal only
+
+
+================================================================================
+2. DOCKERFILE STANDARD — BACKEND (vacation-backend)
+================================================================================
+
+The following is our reference pattern for a Node.js service. The instruction
+ordering is deliberate and is not optional:
+
+  FROM node:20-alpine          # Minimal base image
+  WORKDIR /app
+
+  COPY package*.json ./        # Copy dependency manifests first
+  RUN npm ci --only=production # Install before copying source
+
+  COPY . .                     # Application code last
+
+  EXPOSE 3000
+  CMD ["node", "src/index.js"]
+
+Two decisions in this file matter more than they appear to:
+
+  - We use Alpine because it keeps images small. A Node Alpine image sits
+    around 50–70 MB against 300–900 MB for the Debian-based equivalent.
+    Smaller images pull faster, deploy faster, and present a smaller attack
+    surface.
+
+  - We copy package*.json before the application code because Docker caches
+    layers. If everything is copied at once, any single code change
+    invalidates the dependency-install layer and forces a full npm ci on every
+    build. Separating them means dependencies are only reinstalled when the
+    manifests actually change. This is the single highest-leverage habit for
+    keeping build times down.
+
+
+2.1  What this project currently uses (backend/Dockerfile)
+------------------------------------------------------------------------
+
+  FROM node:20-alpine
+
+  WORKDIR /app
+
+  COPY package*.json ./
+  RUN npm install --omit=dev
+
+  COPY . .
+
+  EXPOSE 3001
+
+  CMD ["npm", "start"]
+
+Explanation of the current backend Dockerfile:
+
+  base       Uses node:20-alpine — same minimal base as the org standard.
+  deps order Copies package*.json before application code — layer caching is
+             preserved; dependency install is skipped when only server.js changes.
+  install    Uses npm install --omit=production (equivalent intent to
+             --only=production). npm ci is preferred when package-lock.json
+             exists; this project does not yet commit a lockfile.
+  runtime    CMD runs via npm start, which resolves to "node server.js".
+             Direct CMD ["node", "server.js"] would shave one process layer.
+  port       EXPOSE 3001 matches PORT in docker-compose.yml and server.js.
+
+
+2.2  Gaps vs production standard (and recommended upgrades)
+------------------------------------------------------------------------
+
+  Current state                          Production target
+  -------------------------------------  ----------------------------------
+  npm install --omit=dev                 npm ci --only=production
+  No package-lock.json                   Commit package-lock.json; use npm ci
+  Single-stage, includes all source      Optional runner stage copying only
+                                         server.js + node_modules production
+  Runs as root (default)                 Non-root user (see section 2.3 / 6.3)
+  CMD ["npm", "start"]                   CMD ["node", "server.js"]
+
+
+2.3  Recommended production backend Dockerfile (reference — not yet applied)
+------------------------------------------------------------------------
+
+This is the pattern this service would adopt before shipping to Cloud Run or
+similar. No TypeScript compile step is needed; server.js runs directly.
+
+  # --- Base ---
+  FROM node:20-alpine AS base
+
+  # --- Dependencies ---
+  FROM base AS deps
+  RUN apk add --no-cache libc6-compat
+  WORKDIR /app
+  COPY package.json package-lock.json ./
+  RUN npm ci --only=production
+
+  # --- Runtime ---
+  FROM base AS runner
+  WORKDIR /app
+  ENV NODE_ENV=production
+  RUN addgroup --system --gid 1001 nodejs && \
+      adduser --system --uid 1001 expressjs
+  COPY --from=deps /app/node_modules ./node_modules
+  COPY server.js ./
+  USER expressjs
+  EXPOSE 3001
+  CMD ["node", "server.js"]
+
+  libc6-compat  Added on Alpine so native Node addons expecting glibc behave
+                correctly if introduced later (e.g. certain pg builds).
+  runner        Copies only node_modules and server.js — no package.json
+                scripts, no dev tooling, no .dockerignore leftovers.
+  USER          Process does not run as root.
+
+
+================================================================================
+3. DOCKERFILE STANDARD — FRONTEND (vacation-frontend)
+================================================================================
+
+The frontend is a static React app. Production standard is a multi-stage build:
+Node compiles the bundle; nginx serves it. Build-time tooling never ships.
+
+3.1  What this project uses (frontend/Dockerfile)
+------------------------------------------------------------------------
+
+  # Stage 1 — build
+  FROM node:20-alpine AS build
+
+  WORKDIR /app
+
+  COPY package*.json ./
+  RUN npm install
+
+  COPY . .
+  RUN npm run build
+
+  # Stage 2 — runtime
+  FROM nginx:alpine
+
+  COPY --from=build /app/dist /usr/share/nginx/html
+  COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+  EXPOSE 80
+
+  CMD ["nginx", "-g", "daemon off;"]
+
+Explanation:
+
+  build stage   Installs all dependencies (including Vite devDependencies),
+                copies source, runs "vite build" → output in /app/dist.
+  runtime stage Final image is nginx:alpine (~40 MB) with only static files
+                and nginx.conf. No Node, no node_modules, no source.
+  nginx.conf    Proxies /api/ to http://backend:3001 (Docker Compose DNS).
+                Serves index.html for all other routes (SPA fallback).
+
+
+3.2  nginx reverse proxy (frontend/nginx.conf)
+------------------------------------------------------------------------
+
+  location /api/ {
+      proxy_pass http://backend:3001;
+      ...
+  }
+
+  location / {
+      try_files $uri $uri/ /index.html;
+  }
+
+Why this matters:
+
+  - The browser always calls /api on the same origin (localhost:8080).
+  - No CORS configuration is required in the browser for API calls.
+  - "backend" resolves to the backend container on the Compose network.
+  - try_files ensures React client-side routing works after a page refresh.
+
+
+================================================================================
+4. BUILD AND RUN — INDIVIDUAL SERVICES
+================================================================================
+
+Flags we rely on:
+  -d              Runs detached (background)
+  -p HOST:CONT    Maps host port to container port
+  --name NAME     Human-readable container name instead of a random hash
+  --build         Rebuild images before starting (Compose)
+
+
+4.1  Build and run backend only (requires a running database)
+------------------------------------------------------------------------
+
+  docker build -t vacation-backend:local ./backend
+
+  docker run -d -p 3001:3001 --name vacation-backend \
+    -e DATABASE_URL=postgres://vacation:vacation@host.docker.internal:5432/vacation_db \
+    -e PORT=3001 \
+    vacation-backend:local
+
+  docker logs -f vacation-backend
+
+Note: When not using Compose, the database hostname must be reachable from
+inside the container (host.docker.internal on Docker Desktop, or a published
+db port). Compose is the intended workflow for this project.
+
+
+4.2  Build and run frontend only (requires a running backend on Compose network)
+------------------------------------------------------------------------
+
+  docker build -t vacation-frontend:local ./frontend
+
+  # Frontend expects "backend" hostname — best run via Compose, not standalone.
+  docker compose up -d backend
+  docker run -d -p 8080:80 --name vacation-frontend \
+    --network kh_practice_default \
+    vacation-frontend:local
+
+  docker logs -f vacation-frontend
+
+
+4.3  Build and run the full stack (recommended)
+------------------------------------------------------------------------
+
+  docker compose up --build
+
+  # Or detached:
+  docker compose up --build -d
+
+  Open http://localhost:8080
+
+  docker compose ps
+  docker compose logs -f
+  docker compose logs -f backend
+  docker compose down
+  docker compose down -v          # Destructive — wipes postgres_data volume
+
+
+================================================================================
+5. CHALLENGES & TROUBLESHOOTING
+================================================================================
+
+This section documents problems encountered (or likely to occur) when building
+and running Dream Vacation Destinations, with causes and fixes specific to this
+stack: vacation-frontend, vacation-backend, and vacation-db.
+
+
+5.1  Container exits immediately after starting
+------------------------------------------------------------------------
+
+Symptom:
+  docker compose ps shows a service missing or unhealthy.
+  docker ps -a shows vacation-backend or vacation-db with status Exited.
+
+Cause:
+  The main process inside the container crashed or completed. For this project,
+  the most common case is vacation-backend failing during startup because it
+  cannot reach PostgreSQL.
+
+Fix:
+  docker compose logs backend
+  docker compose logs db
+
+  Typical backend errors and what they mean:
+
+  Error                                      Likely cause
+  -----------------------------------------  --------------------------------
+  "Could not connect to database"            DB not ready, wrong DATABASE_URL,
+                                             or db container not running
+  "Failed to start server"                   Uncaught error in server.js
+  ECONNREFUSED on port 5432                  Hostname "db" unreachable — backend
+                                             not on the Compose network
+
+  Ensure the full stack is started (not backend alone without a database):
+
+    docker compose up --build
+
+  If running backend outside Compose, DATABASE_URL must point to a reachable
+  host (e.g. host.docker.internal on Docker Desktop), not "db".
+
+
+5.2  Port already in use
+------------------------------------------------------------------------
+
+Symptom:
+  Error: bind: address already in use
+  Or: docker compose up fails when mapping a host port.
+
+Cause:
+  Another process (or a previous container) is already bound to the port this
+  project maps on the host.
+
+Ports used by this project:
+
+  Host port   Service              Container port
+  ---------   -------------------  --------------
+  8080        vacation-frontend    80
+  3001        vacation-backend     3001
+  (none)      vacation-db            5432 (internal only)
+
+Fix — Linux / macOS:
+
+  sudo lsof -i :8080
+  sudo lsof -i :3001
+
+Fix — Windows (PowerShell):
+
+  netstat -ano | findstr :8080
+  netstat -ano | findstr :3001
+
+  Kill the process using the PID, or change the host port in docker-compose.yml:
+
+    ports:
+      - "8081:80"      # frontend — open http://localhost:8081 instead
+      - "3002:3001"    # backend — only if you need direct API access
+
+  Also check for leftover containers:
+
+    docker ps -a
+    docker stop vacation-frontend vacation-backend
+    docker rm vacation-frontend vacation-backend
+
+
+5.3  "Cannot connect to the Docker daemon"
+------------------------------------------------------------------------
+
+Symptom:
+  Every docker command fails with:
+  "Cannot connect to the Docker daemon" or "error during connect".
+
+Causes & fixes:
+
+  Windows (this project's primary environment):
+    Docker Desktop is not running. Start Docker Desktop and wait until the
+    engine reports "Running", then retry docker compose up --build.
+
+  Linux:
+    Docker service isn't running:
+      sudo systemctl start docker
+
+    User not in the docker group:
+      sudo usermod -aG docker $USER
+      # Log out and back in, then retry.
+
+
+5.4  Containers can't communicate with each other
+------------------------------------------------------------------------
+
+Symptom:
+  - Frontend shows: "Could not load your vacation list."
+  - Browser Network tab: /api/countries returns 502 Bad Gateway or connection
+    refused.
+  - Backend logs: connection errors to database or unknown host "db".
+
+Cause:
+  Containers are on different networks, or a service name is wrong. Inside a
+  container, localhost refers to that container — not the host machine and not
+  sibling containers.
+
+How this project resolves services (Compose network only):
+
+  From vacation-frontend nginx:  backend:3001   (see frontend/nginx.conf)
+  From vacation-backend:         db:5432         (see DATABASE_URL in compose)
+
+Fix:
+
+  1. Run via Compose so all three services share the default network:
+       docker compose up --build
+
+  2. Do not set DATABASE_URL to localhost inside the backend container — use
+     the service name db:
+       postgres://vacation:vacation@db:5432/vacation_db
+
+  3. Do not run the frontend container standalone without joining the Compose
+     network — nginx proxies to hostname "backend", which only resolves when
+     both containers are on the same network.
+
+  4. If testing the API directly from your host machine, use:
+       http://localhost:3001/api/health
+     not http://backend:3001 (that hostname only works inside Docker).
+
+
+5.5  Frontend loads but adding a country fails
+------------------------------------------------------------------------
+
+Symptom:
+  UI renders; list may load; adding a country shows an error message.
+
+Possible causes:
+
+  Symptom / message                    Cause                          Fix
+  -----------------------------------  -----------------------------  -----------------
+  "Country not found"                  Name typo or API unavailable   Check spelling;
+                                                                      see 5.6
+  "Country already in your list"       Duplicate (HTTP 409)           Expected —
+                                                                      pick another
+  "Something went wrong"               Network or 500 from backend    docker compose
+                                                                      logs backend
+  "Failed to add country"              Backend or external API error  Check logs;
+                                                                      verify outbound
+                                                                      internet from
+                                                                      container
+
+
+5.6  External country API failures
+------------------------------------------------------------------------
+
+Symptom:
+  Valid country names return "Country not found" even when spelled correctly.
+
+Cause:
+  The primary REST Countries API (v3.1) is deprecated and may be unavailable
+  or rate-limited. This project includes a fallback (api.geocoded.me), but both
+  sources require outbound HTTPS from the backend container.
+
+Fix:
+
+  docker compose logs backend
+  # Look for: "Primary countries API unavailable, trying fallback"
+
+  Verify environment variables in docker-compose.yml:
+    COUNTRIES_API_BASE_URL
+    COUNTRIES_API_FALLBACK_BASE_URL
+
+  Test from the host (bypasses Docker networking issues):
+    curl http://localhost:3001/api/health
+
+
+5.7  Build cache causing stale code
+------------------------------------------------------------------------
+
+Symptom:
+  Code changes to server.js, App.jsx, or nginx.conf are not reflected after
+  docker compose up.
+
+Cause:
+  Docker reused a cached image layer from a previous build.
+
+Fix:
+
+  Rebuild without cache:
+    docker compose build --no-cache
+    docker compose up
+
+  Or rebuild a single service:
+    docker compose build --no-cache backend
+    docker compose up backend
+
+  Prevention (already applied in this project):
+    - backend/Dockerfile and frontend/Dockerfile copy package*.json before
+      application source so dependency layers cache independently of code.
+    - Use docker compose up --build after code changes (not just docker
+      compose up, which reuses existing images).
+
+
+5.8  Image size is enormous
+------------------------------------------------------------------------
+
+Symptom:
+  docker images shows vacation-backend or vacation-frontend at hundreds of MB
+  or more, or builds are very slow.
+
+Fixes (this project):
+
+  [x] Alpine base images — node:20-alpine, nginx:alpine, postgres:16-alpine
+  [x] Multi-stage frontend — final image is nginx + static dist only
+  [x] .dockerignore on backend and frontend:
+
+      # backend/.dockerignore and frontend/.dockerignore
+      node_modules
+      npm-debug.log
+      .env
+
+  Additional .dockerignore entries worth adding if images grow:
+
+      .git
+      *.log
+      dist          # frontend — avoid copying stale local builds into context
+      coverage
+
+  Backend is single-stage today; see section 2.3 for a slimmer runner-stage
+  pattern that copies only server.js and production node_modules.
+
+
+5.9  Volume data not persisting
+------------------------------------------------------------------------
+
+Symptom:
+  Saved countries disappear after docker compose down and up, or the database
+  appears empty on every restart.
+
+Cause:
+  Data was written to the container's writable layer instead of the named volume,
+  or volumes were explicitly removed.
+
+Fix:
+
+  Ensure docker-compose.yml mounts postgres_data at the correct Postgres path:
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  Normal restart (data kept):
+    docker compose down
+    docker compose up
+
+  Accidental wipe (data destroyed):
+    docker compose down -v     # removes postgres_data — use only intentionally
+
+  Inspect the volume:
+    docker volume ls
+    docker volume inspect kh_practice_postgres_data
+
+
+5.10  Backend restart loop ("Waiting for database...")
+------------------------------------------------------------------------
+
+Symptom:
+  docker compose logs backend repeats:
+  "Waiting for database... (1/30)" through "(30/30)"
+  Then container exits; restart: on-failure may loop.
+
+Cause:
+  PostgreSQL is not healthy, not on the same network, or DATABASE_URL is wrong.
+
+Fix:
+
+  1. Check db health:
+       docker compose ps
+       docker compose logs db
+
+  2. Confirm db healthcheck passes (pg_isready -U vacation -d vacation_db).
+
+  3. Confirm DATABASE_URL uses hostname db, not localhost:
+       postgres://vacation:vacation@db:5432/vacation_db
+
+  This project uses both Compose healthcheck (depends_on: service_healthy) and
+  application-level waitForDb() in server.js as defence in depth.
+
+
+5.11  "No space left on device"
+------------------------------------------------------------------------
+
+Symptom:
+  docker compose build or docker pull fails with a disk space error.
+
+Fix:
+
+  docker system df
+
+  # Remove stopped containers, unused networks, dangling images
+  docker system prune
+
+  # Also remove unused volumes (destructive — may delete unrelated volumes)
+  docker system prune --volumes
+
+  On Windows, also check Docker Desktop → Settings → Resources → Disk image size.
+
+
+5.12  Quick diagnostic checklist
+------------------------------------------------------------------------
+
+  Step   Command                              What to look for
+  -----  -----------------------------------  ---------------------------
+  1      docker compose ps                    All three services Up/healthy
+  2      docker compose logs db               Postgres ready for connections
+  3      docker compose logs backend          "Backend running on port 3001"
+  4      curl http://localhost:3001/api/health   {"status":"ok"}
+  5      Open http://localhost:8080           UI loads; list or empty state
+  6      docker compose logs frontend         nginx started, no proxy errors
+
+
+================================================================================
+6. LESSONS LEARNED
+================================================================================
+
+Lessons drawn from building and running this project, aligned with org Docker
+standards and noting where this repo already follows them or still has room to
+improve.
+
+
+6.1  Layer order is a real performance lever
+------------------------------------------------------------------------
+
+Organising Dockerfiles so the least-frequently-changed instructions come first
+(base image, package installs) and the most-frequently-changed come last
+(application code) cuts build times dramatically.
+
+In this project:
+  - backend/Dockerfile copies package*.json, runs npm install, then COPY . .
+  - frontend/Dockerfile does the same before npm run build.
+
+Result: editing server.js or App.jsx does not trigger a full dependency
+reinstall on the next docker compose build.
+
+
+6.2  Multi-stage builds should be the default, not an afterthought
+------------------------------------------------------------------------
+
+The reduction in image size improves pull times, reduces attack surface, and is
+cleaner operationally. Start with multi-stage from day one.
+
+In this project:
+  - Frontend: already multi-stage (Node build → nginx runtime). The shipped
+    image contains no Vite, no source, and no node_modules.
+  - Backend: still single-stage. Section 2.3 documents the runner-stage
+    upgrade path before any production deployment.
+
+
+6.3  Never run containers as root in production
+------------------------------------------------------------------------
+
+By default, processes inside a container run as root. Add a dedicated user in
+the Dockerfile:
+
+  RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+  USER appuser
+
+In this project:
+  - vacation-backend currently runs as root (default node:20-alpine behaviour).
+  - vacation-frontend nginx image runs as a reduced-privilege nginx user by
+    default in nginx:alpine.
+
+Lesson: the backend Dockerfile should adopt a non-root USER before this stack
+is deployed beyond local development.
+
+
+6.4  .dockerignore is not optional
+------------------------------------------------------------------------
+
+Forgetting it leads to accidentally copying node_modules, .git, or .env files
+into images — causing bloated images and potential secret leakage.
+
+In this project:
+  - backend/.dockerignore excludes node_modules, npm-debug.log, .env
+  - frontend/.dockerignore excludes node_modules, dist, npm-debug.log, .env
+
+Both are in place. If build context grows, add .git and coverage/.
+
+
+6.5  Docker Compose is for development; it is not a production orchestrator
+------------------------------------------------------------------------
+
+Compose gets you to a working local environment fast. Once workloads need high
+availability, auto-healing, and rolling updates, the answer is Kubernetes (or
+a managed platform such as Cloud Run with separate service definitions).
+
+In this project:
+  - docker-compose.yml is the correct tool for learning and local full-stack
+    development.
+  - Production would split into separate deployed services (API image, static
+    frontend, managed PostgreSQL) with secrets from a secret manager — not
+    inline vacation/vacation credentials in Compose.
+
+
+6.6  depends_on does not mean "wait until ready"
+------------------------------------------------------------------------
+
+By default, depends_on only waits for the container to start — not for the
+service inside it to be ready. Use healthcheck with condition: service_healthy.
+
+In this project:
+  - backend depends_on db with condition: service_healthy
+  - db defines a pg_isready healthcheck
+  - server.js additionally implements waitForDb() with 30 retries
+
+Lesson: Compose healthcheck alone is not always enough; application-level
+retry on startup is cheap insurance for database connection races.
+
+
+6.7  Use service names, not localhost, inside containers
+------------------------------------------------------------------------
+
+A recurring source of confusion in this stack: DATABASE_URL must use hostname
+db; nginx must proxy to backend — not localhost or 127.0.0.1. Localhost inside
+a container always means that container.
+
+This was an explicit design choice in docker-compose.yml and nginx.conf. Getting
+it wrong produces the symptoms in section 5.4.
+
+
+6.8  Reverse proxy the API through the frontend origin
+------------------------------------------------------------------------
+
+The frontend calls /api (relative path). nginx (Docker) and Vite (local dev)
+both proxy to the backend. This avoids browser CORS issues and keeps a single
+origin for the user (http://localhost:8080 in Docker, http://localhost:3000
+in dev).
+
+Lesson: configuring the proxy once in nginx.conf and vite.config.js means the
+React code never needs environment-specific API base URLs.
+
+
+6.9  Tag images meaningfully
+------------------------------------------------------------------------
+
+Using only latest in production is a bad habit. Always tag with a version number
+or commit SHA so deployments are traceable and rollbacks are possible.
+
+In this project:
+  - Local builds use implicit latest tags from Compose.
+  - Section 12 documents registry tagging (vacation-backend:1.0, $COMMIT_SHA)
+    for when CI/CD is added.
+
+
+6.10  Secrets management is a first-class concern
+------------------------------------------------------------------------
+
+.env files are acceptable locally. In any production or shared environment, use
+a proper secrets manager from day one.
+
+In this project:
+  - backend/.env.example provides a safe template for local non-Docker runs.
+  - docker-compose.yml currently embeds POSTGRES_USER, POSTGRES_PASSWORD, and
+    DATABASE_URL with simple demo values (vacation/vacation).
+
+Lesson: this is intentional for a learning repo, but the habit of hardcoding
+credentials in Compose should not carry over to production. Move to env_file +
+gitignored .env or a secret manager before any shared deployment.
+
+
+6.11  Plan for external API dependency failure
+------------------------------------------------------------------------
+
+This app depends on third-party HTTP APIs for country metadata. The primary
+source (REST Countries v3.1) is deprecated; the backend implements a fallback
+and normalises both responses before insert.
+
+Lesson: containerising the app does not remove external dependencies. Log fallback
+usage, monitor API errors, and treat outbound network access as a runtime
+requirement for the backend container.
+
+
+================================================================================
+7. MULTI-SERVICE APPLICATION (docker-compose.yml)
+================================================================================
+
+Real services do not run in isolation. This project's local stack defines the
+application alongside PostgreSQL in a single docker-compose.yml. The API waits
+on a healthy database before starting.
+
+  services:
+    db:
+      image: postgres:16-alpine
+      container_name: vacation-db
+      environment:
+        POSTGRES_USER: vacation
+        POSTGRES_PASSWORD: vacation
+        POSTGRES_DB: vacation_db
+      volumes:
+        - postgres_data:/var/lib/postgresql/data
+      healthcheck:
+        test: ["CMD-SHELL", "pg_isready -U vacation -d vacation_db"]
+        interval: 5s
+        timeout: 5s
+        retries: 5
+
+    backend:
+      build: ./backend
+      container_name: vacation-backend
+      environment:
+        DATABASE_URL: postgres://vacation:vacation@db:5432/vacation_db
+        PORT: 3001
+        COUNTRIES_API_BASE_URL: https://restcountries.com/v3.1
+        COUNTRIES_API_FALLBACK_BASE_URL: https://api.geocoded.me/v2
+      ports:
+        - "3001:3001"
+      depends_on:
+        db:
+          condition: service_healthy
+      restart: on-failure
+
+    frontend:
+      build: ./frontend
+      container_name: vacation-frontend
+      ports:
+        - "8080:80"
+      depends_on:
+        - backend
+
+    volumes:
+      postgres_data:
+
+Explanation:
+
+  db            PostgreSQL 16 on Alpine. Not published to the host — only
+                reachable as hostname "db" inside the Compose network.
+  healthcheck   pg_isready confirms the database accepts connections before
+                the backend starts (depends_on condition: service_healthy).
+  backend       Builds from ./backend. Connects to db via service name in
+                DATABASE_URL. restart: on-failure recovers from startup races.
+  frontend      Multi-stage nginx image. depends_on backend for start order.
+                Proxies /api to backend:3001 via nginx.conf.
+  postgres_data Named volume — survives docker compose down; wiped with -v.
+
+Application-level DB wait:
+
+  server.js also implements waitForDb() (30 retries, 2 s apart). Compose
+  healthcheck + application retry is defence in depth: the container can be
+  "healthy" before the Node pool connects reliably.
+
+
+================================================================================
+8. ENVIRONMENT VARIABLES AND SECRETS
+================================================================================
+
+Secrets are never hardcoded into a Dockerfile. For local development we use
+environment variables — ideally via a .env file that Compose loads and that is
+never committed to version control.
+
+8.1  Backend variables
+------------------------------------------------------------------------
+
+  Variable                            Default / example
+  ----------------------------------  ----------------------------------------
+  DATABASE_URL                        postgres://vacation:vacation@db:5432/vacation_db
+  PORT                                3001
+  COUNTRIES_API_BASE_URL              https://restcountries.com/v3.1
+  COUNTRIES_API_FALLBACK_BASE_URL     https://api.geocoded.me/v2
+
+Local non-Docker template: backend/.env.example
+
+  DATABASE_URL=postgres://vacation:vacation@localhost:5432/vacation_db
+  PORT=3001
+  COUNTRIES_API_BASE_URL=https://restcountries.com/v3.1
+  COUNTRIES_API_FALLBACK_BASE_URL=https://api.geocoded.me/v2
+
+8.2  Current Compose approach vs production standard
+------------------------------------------------------------------------
+
+  Current (learning / local):
+    POSTGRES_USER, POSTGRES_PASSWORD, and DATABASE_URL are set inline in
+    docker-compose.yml with simple values (vacation / vacation).
+
+  Production standard:
+    Use env_file: .env or Compose variable substitution (${POSTGRES_PASSWORD})
+    and never commit real secrets. For deployed environments, secrets are
+    managed through a dedicated store (GCP Secret Manager, HashiCorp Vault,
+    Kubernetes Secrets) — not .env files on disk in the image or repo.
+
+  Recommended local Compose improvement:
+
+    services:
+      backend:
+        env_file:
+          - .env
+
+    # .env  (gitignored)
+    POSTGRES_PASSWORD=<generated>
+    DATABASE_URL=postgresql://vacation:${POSTGRES_PASSWORD}@db:5432/vacation_db
+
+
+================================================================================
+9. VOLUMES — PERSISTING STATE
+================================================================================
+
+Container storage is ephemeral by default. Anything that must survive a restart
+lives on a named volume.
+
+This project:
+
+  volumes:
+    postgres_data:
+
+  Mounted at: /var/lib/postgresql/data inside vacation-db
+
+Commands:
+
+  docker volume ls
+  docker volume inspect kh_practice_postgres_data
+  docker compose down          # Stops containers; volume retained
+  docker compose down -v       # Destructive — postgres_data removed; DB empty
+
+Manual volume creation (equivalent to Compose-managed):
+
+  docker volume create postgres_data
+  docker run -d \
+    -v postgres_data:/var/lib/postgresql/data \
+    -e POSTGRES_USER=vacation \
+    -e POSTGRES_PASSWORD=vacation \
+    -e POSTGRES_DB=vacation_db \
+    --name vacation-db \
+    postgres:16-alpine
+
+  docker volume rm postgres_data    # Destructive — data is gone
+
+
+================================================================================
+10. NETWORKING
+================================================================================
+
+Containers on a shared Compose network resolve each other by service name.
+
+  From vacation-backend:  hostname "db"     → PostgreSQL (port 5432)
+  From vacation-frontend: hostname "backend" → Express API (port 3001)
+
+This name-based resolution is the mechanism behind depends_on and proxy_pass
+in nginx.conf. No hardcoded IP addresses are required.
+
+Compose creates a default bridge network (typically <project>_default, e.g.
+kh_practice_default). All services in docker-compose.yml join it automatically.
+
+Database isolation:
+
+  The db service has no ports: mapping. It is not reachable from the host
+  machine — only from backend on the internal network. This is intentional.
+
+Manual network example (outside Compose):
+
+  docker network create vacation-network
+  docker run -d --name vacation-db  --network vacation-network postgres:16-alpine
+  docker run -d --name vacation-backend --network vacation-network vacation-backend:local
+
+
+================================================================================
+11. MULTI-STAGE BUILDS (PRODUCTION STANDARD)
+================================================================================
+
+For any production image we use multi-stage builds to separate build-time
+tooling from the runtime, so the shipped image carries only compiled output.
+
+11.1  Frontend — already multi-stage (production pattern)
+------------------------------------------------------------------------
+
+  Stage 1 (build)     node:20-alpine — npm install, vite build → dist/
+  Stage 2 (runtime)   nginx:alpine   — dist/ + nginx.conf only
+
+  Final image contains: no source, no devDependencies, no Node build tools.
+  Reduces image size and attack surface.
+
+
+11.2  Backend — single-stage today; multi-stage reference in section 2.3
+------------------------------------------------------------------------
+
+  Current image ships server.js and full node_modules (production only).
+  A runner stage would further trim anything not needed at runtime and allow
+  a non-root USER without file-permission issues from the build stage.
+
+
+11.3  Generic Node compiled-service pattern (for reference)
+------------------------------------------------------------------------
+
+  # Stage 1 — build
+  FROM node:20-alpine AS builder
+  WORKDIR /app
+  COPY package*.json ./
+  RUN npm ci
+  COPY . .
+  RUN npm run build
+
+  # Stage 2 — runtime
+  FROM node:20-alpine AS production
+  WORKDIR /app
+  COPY package*.json ./
+  RUN npm ci --only=production
+  COPY --from=builder /app/dist ./dist
+  EXPOSE 3000
+  CMD ["node", "dist/index.js"]
+
+This project's backend does not compile TypeScript; section 2.3 shows the
+adapted runner pattern for plain server.js.
+
+
+================================================================================
+12. PUSHING TO A REGISTRY
+================================================================================
+
+Images built locally can be tagged and pushed for deployment. Replace
+placeholders with your org, project, and repository names.
+
+12.1  Docker Hub
+------------------------------------------------------------------------
+
+  docker login
+
+  docker build -t vacation-backend:1.0 ./backend
+  docker tag vacation-backend:1.0 <dockerhub-user>/vacation-backend:1.0
+  docker push <dockerhub-user>/vacation-backend:1.0
+
+  docker build -t vacation-frontend:1.0 ./frontend
+  docker tag vacation-frontend:1.0 <dockerhub-user>/vacation-frontend:1.0
+  docker push <dockerhub-user>/vacation-frontend:1.0
+
+
+12.2  Google Cloud Artifact Registry
+------------------------------------------------------------------------
+
+  gcloud auth configure-docker <region>-docker.pkg.dev
+
+  docker build -t vacation-backend:1.0 ./backend
+  docker tag vacation-backend:1.0 \
+    <region>-docker.pkg.dev/<project-id>/<repository>/vacation-backend:1.0
+  docker push \
+    <region>-docker.pkg.dev/<project-id>/<repository>/vacation-backend:1.0
+
+  docker build -t vacation-frontend:1.0 ./frontend
+  docker tag vacation-frontend:1.0 \
+    <region>-docker.pkg.dev/<project-id>/<repository>/vacation-frontend:1.0
+  docker push \
+    <region>-docker.pkg.dev/<project-id>/<repository>/vacation-frontend:1.0
+
+
+================================================================================
+13. CI/CD INTEGRATION (REFERENCE — NOT YET CONFIGURED)
+================================================================================
+
+Images are typically built and pushed automatically on merge to main. Every
+image is tagged with both latest and the commit SHA for traceability.
+
+Example Cloud Build for the backend:
+
+  steps:
+    - name: 'gcr.io/cloud-builders/docker'
+      args: ['build',
+             '-t', '<region>-docker.pkg.dev/$PROJECT_ID/<repository>/vacation-backend:latest',
+             '-t', '<region>-docker.pkg.dev/$PROJECT_ID/<repository>/vacation-backend:$COMMIT_SHA',
+             './backend']
+
+    - name: 'gcr.io/cloud-builders/docker'
+      args: ['push', '<region>-docker.pkg.dev/$PROJECT_ID/<repository>/vacation-backend:latest']
+
+    - name: 'gcr.io/cloud-builders/docker'
+      args: ['push', '<region>-docker.pkg.dev/$PROJECT_ID/<repository>/vacation-backend:$COMMIT_SHA']
+
+  images:
+    - '<region>-docker.pkg.dev/$PROJECT_ID/<repository>/vacation-backend:latest'
+    - '<region>-docker.pkg.dev/$PROJECT_ID/<repository>/vacation-backend:$COMMIT_SHA'
+
+Repeat with context ./frontend for the nginx image. Database (postgres:16-alpine)
+uses the public image directly — not built from this repo.
+
+
+================================================================================
+14. API ENDPOINTS (BACKEND)
+================================================================================
+
+  Method   Endpoint              Description
+  ------   --------------------  ------------------------------------------
+  GET      /api/health           Health check (includes DB ping)
+  GET      /api/countries        List all saved countries (sorted by name)
+  POST     /api/countries        Add country by name (body: { "name": "..." })
+  DELETE   /api/countries/:id    Remove country by database id
+
+External data sources (called by backend only, not by browser):
+
+  Primary:   https://restcountries.com/v3.1/name/{name}
+  Fallback:  https://api.geocoded.me/v2/countries?q={name}&limit=1
+
+
+================================================================================
+15. PROJECT FILE STRUCTURE
+================================================================================
+
+  KH_PRACTICE/
+  |
+  |-- docker-compose.yml          Orchestrates db, backend, frontend
+  |-- README.md                   Quick start
+  |-- DOCUMENTATION.md            Full app documentation (Markdown)
+  |-- DOCUMENTATION.txt           This file
+  |
+  |-- backend/
+  |   |-- Dockerfile              Node 20 Alpine, single-stage
+  |   |-- .dockerignore           Excludes node_modules, .env
+  |   |-- .env.example            Local dev environment template
+  |   |-- package.json
+  |   |-- server.js               Express API entry point
+  |
+  |-- frontend/
+      |-- Dockerfile              Multi-stage: Vite build + nginx
+      |-- .dockerignore           Excludes node_modules, dist
+      |-- nginx.conf              Static files + /api proxy
+      |-- index.html
+      |-- vite.config.js          Dev proxy /api -> localhost:3001
+      |-- package.json
+      |-- src/
+          |-- main.jsx
+          |-- App.jsx             Main UI
+          |-- App.css
+          |-- index.css
+
+
+================================================================================
+16. RUNNING WITHOUT DOCKER (LOCAL DEVELOPMENT)
+================================================================================
+
+  Backend:
+    cd backend
+    npm install
+    cp .env.example .env
+    npm start                     # listens on PORT (default 3001)
+
+  Frontend:
+    cd frontend
+    npm install
+    npm run dev                   # http://localhost:3000, proxies /api
+
+  Requires a local PostgreSQL instance matching DATABASE_URL in .env.
+
+
+================================================================================
+17. SUMMARY
+================================================================================
+
+  What was built:
+    A three-container stack — React frontend (nginx), Express API, PostgreSQL —
+    for managing a personal dream-vacation country list.
+
+  How Docker is used:
+    - backend/Dockerfile:     Node Alpine, layer-cached npm install, port 3001
+    - frontend/Dockerfile:    Multi-stage Vite build + nginx static serve
+    - docker-compose.yml:     Service orchestration, health checks, named volume
+    - nginx.conf:             Reverse proxy /api to backend on Compose network
+
+  Why these patterns:
+  - Alpine bases minimize image size and pull time.
+  - package*.json before COPY . . keeps rebuilds fast via layer cache.
+  - Multi-stage frontend separates build tooling from the shipped runtime image.
+  - depends_on + healthcheck prevents the API from starting before PostgreSQL.
+  - Internal DB networking reduces accidental exposure of the database.
+  - Named volumes persist bucket-list data across container restarts.
+
+  Alignment with org Docker standards:
+    [x] node:20-alpine base
+    [x] Dependency manifests copied before source
+    [x] Multi-stage frontend (production pattern)
+    [x] Compose stack with health-checked PostgreSQL
+    [x] Named volume for database persistence
+    [x] Troubleshooting and lessons learned documented (sections 5–6)
+    [ ] npm ci (requires package-lock.json — not yet in repo)
+    [ ] Non-root USER in backend runner stage
+    [ ] Secrets via .env / secret manager (credentials inline for local demo)
+    [ ] CI/CD pipeline (documented as reference only)
+
+================================================================================
+  END OF DOCUMENTATION
+================================================================================
