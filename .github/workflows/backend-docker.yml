@@ -1,0 +1,43 @@
+# Builds the backend Docker image and pushes it to Docker Hub.
+#
+# Setup (one time):
+#   1. Create a Docker Hub access token (not your password)
+#   2. Add GitHub repo secrets:
+#        DOCKERHUB_USERNAME  → your Docker Hub username
+#        DOCKERHUB_TOKEN     → your access token
+#
+# Runs automatically on every push to main.
+
+name: Backend — Build & Push
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:  # allows manual "Run workflow" from the Actions tab
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Download the repository code onto the runner
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2. Log in to Docker Hub so we can push the image
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # 3. Build the image from backend/Dockerfile and push to Docker Hub
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/vacation-backend:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/vacation-backend:${{ github.sha }}
