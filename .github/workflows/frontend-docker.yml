@@ -6,7 +6,10 @@
 #        DOCKERHUB_USERNAME  → your Docker Hub username
 #        DOCKERHUB_TOKEN     → your access token
 #
-# Runs automatically on every push to main.
+# Triggers:
+#   - Push to main (frontend/ changes only)  → build and push
+#   - Pull request to main                   → build only, no push
+#   - Manual "Run workflow"                  → build and push
 
 name: Frontend — Build & Push
 
@@ -14,30 +17,46 @@ on:
   push:
     branches:
       - main
-  workflow_dispatch:  # allows manual "Run workflow" from the Actions tab
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/frontend-docker.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/frontend-docker.yml'
+  workflow_dispatch:
+
+env:
+  IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/vacation-frontend
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Download the repository code onto the runner
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 2. Log in to Docker Hub so we can push the image
       - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 3. Build the image from frontend/Dockerfile and push to Docker Hub
       - name: Build and push frontend image
         uses: docker/build-push-action@v6
         with:
           context: ./frontend
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/vacation-frontend:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/vacation-frontend:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Print result
+        run: |
+          echo "Image:  ${{ env.IMAGE }}"
+          echo "Tags:   latest, ${{ github.sha }}"
+          echo "Pushed: ${{ github.event_name != 'pull_request' }}"
